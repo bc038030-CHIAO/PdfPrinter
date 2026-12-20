@@ -2,6 +2,14 @@ package com.example.pdfprinter
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
 import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
@@ -15,7 +23,10 @@ import android.printservice.PrinterDiscoverySession
 import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
+import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,14 +108,14 @@ class PdfPrintService : PrintService() {
         // PrintJob 的資料只能在主執行緒讀取，所以先在這裡全部取出
         val pfd: ParcelFileDescriptor?
         val rawName: String
-        val mode: String
+        val isMonochrome: Boolean
         val sizeText: String
         try {
             printJob.start()
             val info = printJob.info
             rawName = info.label ?: "document"
             val attrs = info.attributes
-            mode = if (attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) "黑白" else "彩色"
+            isMonochrome = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
             sizeText = attrs?.mediaSize?.id?.removePrefix("ISO_") ?: "A4"
             pfd = printJob.document.data
         } catch (e: Throwable) {
@@ -116,7 +127,7 @@ class PdfPrintService : PrintService() {
 
         Thread {
             try {
-                val saved = savePdf(pfd, rawName, sizeText, mode)
+                val saved = savePdf(pfd, rawName, sizeText, isMonochrome)
                 runOnMain { printJob.complete() }
                 toast("已儲存至 Download：$saved")
             } catch (e: Throwable) {
@@ -135,9 +146,10 @@ class PdfPrintService : PrintService() {
         pfd: ParcelFileDescriptor?,
         rawName: String,
         sizeText: String,
-        mode: String
+        isMonochrome: Boolean
     ): String {
         val source = pfd ?: error("沒有收到列印資料")
+        val mode = if (isMonochrome) "黑白" else "彩色"
 
         return source.use { descriptor ->
             val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "document" }
@@ -163,11 +175,17 @@ class PdfPrintService : PrintService() {
             val uri = contentResolver.insert(collection, values) ?: error("無法建立檔案")
 
             try {
-                FileInputStream(descriptor.fileDescriptor).use { input ->
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        input.copyTo(out)
-                    } ?: error("無法開啟輸出串流")
-                }
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    if (isMonochrome) {
+                        // 選擇「黑白」時：逐頁渲染並轉為灰階 PDF
+                        writeGrayscalePdf(descriptor, out)
+                    } else {
+                        // 選擇「彩色」時：直接複製原始檔案
+                        FileInputStream(descriptor.fileDescriptor).use { input ->
+                            input.copyTo(out)
+                        }
+                    }
+                } ?: error("無法開啟輸出串流")
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     values.clear()
@@ -183,13 +201,53 @@ class PdfPrintService : PrintService() {
         }
     }
 
-    private fun runOnMain(block: () -> Unit) {
-        android.os.Handler(mainLooper).post(block)
-    }
+    private fun writeGrayscalePdf(sourcePfd: ParcelFileDescriptor, out: OutputStream) {
+        val tempFile = File.createTempFile("temp_print_", ".pdf", cacheDir)
+        try {
+            FileInputStream(sourcePfd.fileDescriptor).use { input ->
+                FileOutputStream(tempFile).use { tempOut ->
+                    input.copyTo(tempOut)
+                }
+            }
 
-    private fun toast(msg: String) {
-        runOnMain {
-            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+            ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekablePfd ->
+                PdfRenderer(seekablePfd).use { renderer ->
+                    val pdfDoc = PdfDocument()
+                    val grayPaint = Paint().apply {
+                        val cm = ColorMatrix().apply { setSaturation(0f) }
+                        colorFilter = ColorMatrixColorFilter(cm)
+                    }
+                    val scale = 2.0f
+
+                    for (i in 0 until renderer.pageCount) {
+                        renderer.openPage(i).use { page ->
+                            val w = page.width
+                            val h = page.height
+                            val bmpW = (w * scale).toInt().coerceAtLeast(1)
+                            val bmpH = (h * scale).toInt().coerceAtLeast(1)
+
+                            val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                            val pageInfo = PdfDocument.PageInfo.Builder(w, h, i + 1).create()
+                            val newPage = pdfDoc.startPage(pageInfo)
+                            newPage.canvas.save()
+                            newPage.canvas.scale(1f / scale, 1f / scale)
+                            newPage.canvas.drawBitmap(bitmap, 0f, 0f, grayPaint)
+                            newPage.canvas.restore()
+                            pdfDoc.finishPage(newPage)
+
+                            bitmap.recycle()
+                        }
+                    }
+
+                    pdfDoc.writeTo(out)
+                    pdfDoc.close()
+                }
+            }
+        } finally {
+            tempFile.delete()
         }
     }
-}
+
