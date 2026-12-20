@@ -47,8 +47,7 @@ object CrashLog {
     }
 
     fun save(ctx: Context, text: String) {
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-            .edit().putString("last", text).commit()
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString("last", text).commit()
     }
 
     fun read(ctx: Context): String? =
@@ -90,21 +89,14 @@ class PdfPrintService : PrintService() {
 
     private fun buildPrinter(): PrinterInfo {
         val id = generatePrinterId(printerKey)
-
-        val fullImageMediaSize = PrintAttributes.MediaSize(
-            MEDIA_ID_FULL_IMAGE,
-            "全圖列印",
-            8268,
-            11693
-        )
-
+        val fullImageSize = PrintAttributes.MediaSize(MEDIA_ID_FULL_IMAGE, "全圖列印", 8268, 11693)
         val caps = PrinterCapabilitiesInfo.Builder(id)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A2, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
-            .addMediaSize(fullImageMediaSize, false)
+            .addMediaSize(fullImageSize, false)
             .addResolution(PrintAttributes.Resolution("r400", "400 dpi", 400, 400), true)
             .setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
@@ -112,7 +104,6 @@ class PdfPrintService : PrintService() {
             )
             .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
             .build()
-
         return PrinterInfo.Builder(id, "治喬開發APP（儲存為 PDF）", PrinterInfo.STATUS_IDLE)
             .setCapabilities(caps)
             .build()
@@ -121,21 +112,18 @@ class PdfPrintService : PrintService() {
     override fun onPrintJobQueued(printJob: PrintJob) {
         val pfd: ParcelFileDescriptor?
         val rawName: String
-        val isMonochrome: Boolean
+        val isMono: Boolean
         val sizeText: String
-        val isFullImage: Boolean
-
+        val isFullImg: Boolean
         try {
             printJob.start()
             val info = printJob.info
             rawName = info.label ?: "document"
             val attrs = info.attributes
-            isMonochrome = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
-
+            isMono = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
             val mediaId = attrs?.mediaSize?.id ?: "ISO_A4"
-            isFullImage = (mediaId == MEDIA_ID_FULL_IMAGE)
-            sizeText = if (isFullImage) "全圖列印" else mediaId.removePrefix("ISO_")
-
+            isFullImg = (mediaId == MEDIA_ID_FULL_IMAGE)
+            sizeText = if (isFullImg) "全圖列印" else mediaId.removePrefix("ISO_")
             pfd = printJob.document.data
         } catch (e: Throwable) {
             CrashLog.save(applicationContext, "讀取列印資料失敗：\n" + Log.getStackTraceString(e))
@@ -146,11 +134,7 @@ class PdfPrintService : PrintService() {
 
         Thread {
             try {
-                val saved = if (isFullImage) {
-                    saveAsSingleLongImage(pfd, rawName, sizeText, isMonochrome)
-                } else {
-                    savePdf(pfd, rawName, sizeText, isMonochrome)
-                }
+                val saved = processAndSave(pfd, rawName, sizeText, isMono, isFullImg)
                 runOnMain { printJob.complete() }
                 toast("已儲存至 Download：$saved")
             } catch (e: Throwable) {
@@ -165,32 +149,29 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    private fun buildOutputFileName(rawName: String, sizeText: String, mode: String, ext: String): String {
-        val invalidChars = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
-        val safe = rawName.map { if (it in invalidChars) '_' else it }.joinToString("").ifBlank { "document" }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        return listOf(safe, sizeText, mode, stamp).joinToString("_") + "." + ext
-    }
-
-    private fun saveAsSingleLongImage(
+    private fun processAndSave(
         pfd: ParcelFileDescriptor?,
         rawName: String,
         sizeText: String,
-        isMonochrome: Boolean
+        isMono: Boolean,
+        isFullImg: Boolean
     ): String {
         val source = pfd ?: error("沒有收到列印資料")
-        val mode = if (isMonochrome) "黑白" else "彩色"
+        val mode = if (isMono) "黑白" else "彩色"
+        val ext = if (isFullImg) "png" else "pdf"
+        val mime = if (isFullImg) "image/png" else "application/pdf"
 
         return source.use { descriptor ->
-            val fileName = buildOutputFileName(rawName, sizeText, mode, "png")
+            val invalid = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
+            val safe = rawName.map { if (it in invalid) '_' else it }.joinToString("").ifBlank { "document" }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            val fileName = listOf(safe, sizeText, mode, stamp).joinToString("_") + "." + ext
 
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
 
             val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -199,11 +180,14 @@ class PdfPrintService : PrintService() {
                 MediaStore.Files.getContentUri("external")
             }
 
-            val uri = contentResolver.insert(collection, values) ?: error("無法建立圖片檔案")
-
+            val uri = contentResolver.insert(collection, values) ?: error("無法建立檔案")
             try {
                 contentResolver.openOutputStream(uri)?.use { out ->
-                    renderMergedLongImage(descriptor, out, isMonochrome)
+                    if (!isFullImg && !isMono) {
+                        FileInputStream(descriptor.fileDescriptor).use { it.copyTo(out) }
+                    } else {
+                        renderDocument(descriptor, out, isMono, isFullImg)
+                    }
                 } ?: error("無法開啟輸出串流")
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -215,47 +199,43 @@ class PdfPrintService : PrintService() {
                 contentResolver.delete(uri, null, null)
                 throw e
             }
-
             fileName
         }
     }
 
-    private fun renderMergedLongImage(
+    private fun renderDocument(
         sourcePfd: ParcelFileDescriptor,
         out: OutputStream,
-        isMonochrome: Boolean
+        isMono: Boolean,
+        isFullImg: Boolean
     ) {
-        val tempFile = File.createTempFile("temp_img_", ".pdf", cacheDir)
+        val tempFile = File.createTempFile("print_tmp_", ".pdf", cacheDir)
         try {
             FileInputStream(sourcePfd.fileDescriptor).use { input ->
-                FileOutputStream(tempFile).use { tempOut ->
-                    input.copyTo(tempOut)
-                }
+                FileOutputStream(tempFile).use { input.copyTo(it) }
             }
+            ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekable ->
+                PdfRenderer(seekable).use { renderer ->
+                    val count = renderer.pageCount
+                    if (count <= 0) error("沒有可列印的頁面")
+                    val paint = if (isMono) Paint().apply {
+                        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                    } else null
 
-            ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekablePfd ->
-                PdfRenderer(seekablePfd).use { renderer ->
-                    val pageCount = renderer.pageCount
-                    if (pageCount <= 0) error("沒有可列印的頁面")
-
-                    var maxRawWidth = 0
-                    var totalRawHeight = 0
-                    val pageSizes = ArrayList<Pair<Int, Int>>(pageCount)
-
-                    for (i in 0 until pageCount) {
-                        renderer.openPage(i).use { page ->
-                            val w = page.width
-                            val h = page.height
-                            pageSizes.add(w to h)
-                            if (w > maxRawWidth) maxRawWidth = w
-                            totalRawHeight += h
+                    if (isFullImg) {
+                        var maxW = 0
+                        var totalH = 0
+                        val sizes = (0 until count).map { idx ->
+                            renderer.openPage(idx).use { p ->
+                                if (p.width > maxW) maxW = p.width
+                                totalH += p.height
+                                p.width to p.height
+                            }
                         }
-                    }
-
-                    var scale = 2.0f
-                    val maxAllowedHeight = 16000f
-                    if (totalRawHeight * scale > maxAllowedHeight) {
-                        scale = (maxAllowedHeight / totalRawHeight).coerceAtLeast(0.5f)
-                    }
-
-                    val finalWidth = (maxRawWidth * scale).toInt().coerceAtLeast(1)
+                        val scale = if (totalH * 2f > 16000f) (16000f / totalH).coerceAtLeast(0.5f) else 2.0f
+                        val finalW = (maxW * scale).toInt().coerceAtLeast(1)
+                        val finalH = (totalH * scale).toInt().coerceAtLeast(1)
+                        val merged = Bitmap.createBitmap(finalW, finalH, Bitmap.Config.ARGB_8888)
+                        try {
+                            val canvas = Canvas(merged)
+                            canvas.drawColor(Color.WHITE)
