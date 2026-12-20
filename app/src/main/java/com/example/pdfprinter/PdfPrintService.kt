@@ -1,7 +1,14 @@
 package com.example.pdfprinter
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,6 +19,8 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -65,6 +74,9 @@ class PdfPrintService : PrintService() {
 
     private val printerKey = "zhiqiao_pdf_printer"
 
+    /** 儲存結果：檔名、頁數、檔案 Uri */
+    private data class Saved(val name: String, val pages: Int, val uri: Uri)
+
     companion object {
         private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
         private const val RES_ID_NORMAL = "r400"
@@ -76,6 +88,11 @@ class PdfPrintService : PrintService() {
 
         private const val MAX_FULL_IMAGE_HEIGHT = 16000f
         private const val MAX_PAGE_PIXELS = 4000f
+
+        // 列印完成後是否自動開啟檔案
+        private const val AUTO_OPEN = true
+
+        private const val NOTIF_CHANNEL = "print_done"
     }
 
     override fun onCreate() {
@@ -102,7 +119,9 @@ class PdfPrintService : PrintService() {
 
     private fun buildPrinter(): PrinterInfo {
         val id = generatePrinterId(printerKey)
-        val fullImageSize = PrintAttributes.MediaSize(MEDIA_ID_FULL_IMAGE, "全圖列印", 8268, 11693)
+        // 單位是 1/1000 吋：寬 A4（8.268 吋），高 30 吋。
+        // 讓 Chrome 把整個網頁排在同一張長紙上，不會把卡片切開。
+        val fullImageSize = PrintAttributes.MediaSize(MEDIA_ID_FULL_IMAGE, "全圖列印", 8268, 30000)
         val caps = PrinterCapabilitiesInfo.Builder(id)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
@@ -151,12 +170,15 @@ class PdfPrintService : PrintService() {
 
         Thread {
             try {
-                val (saved, pages) = processAndSave(pfd, rawName, sizeText, isMono, isFullImg, cropHF)
+                val saved = processAndSave(pfd, rawName, sizeText, isMono, isFullImg, cropHF)
                 runOnMain { printJob.complete() }
                 toast(
-                    if (pages > 0) "已儲存至 Download：$saved（共 $pages 頁）"
-                    else "已儲存至 Download：$saved"
+                    if (saved.pages > 0) "已儲存至 Download：${saved.name}（共 ${saved.pages} 頁）"
+                    else "已儲存至 Download：${saved.name}"
                 )
+                if (AUTO_OPEN) {
+                    openSaved(saved, if (isFullImg) "image/png" else "application/pdf")
+                }
             } catch (e: Throwable) {
                 CrashLog.save(applicationContext, "寫入檔案失敗：\n" + Log.getStackTraceString(e))
                 runOnMain { try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {} }
@@ -169,7 +191,79 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    /** 回傳 (檔名, 頁數)；原樣複製 PDF 時頁數為 0。 */
+    // ───────────── 自動開啟檔案 ─────────────
+
+    private fun openSaved(saved: Saved, mime: String) {
+        if (saved.uri.scheme == "file") {
+            // Android 9 以下：先掃描媒體庫，取得 content:// Uri 才能交給其他 App
+            val path = saved.uri.path ?: return
+            MediaScannerConnection.scanFile(
+                applicationContext, arrayOf(path), arrayOf(mime)
+            ) { _, scanned ->
+                if (scanned != null) launchViewer(scanned, mime, saved.name)
+            }
+        } else {
+            launchViewer(saved.uri, mime, saved.name)
+        }
+    }
+
+    private fun launchViewer(uri: Uri, mime: String, name: String) {
+        runOnMain {
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            try {
+                applicationContext.startActivity(view)
+            } catch (e: ActivityNotFoundException) {
+                toast("找不到可開啟此檔案的 App")
+            } catch (e: Throwable) {
+                // Android 10 以上限制背景啟動畫面：改發通知，點一下即可開啟
+                CrashLog.save(applicationContext, "自動開啟失敗：\n" + Log.getStackTraceString(e))
+                postOpenNotification(view, name)
+            }
+        }
+    }
+
+    private fun postOpenNotification(view: Intent, name: String) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(
+                    NotificationChannel(NOTIF_CHANNEL, "列印完成", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pi = PendingIntent.getActivity(this, 0, view, flags)
+            val builder = if (Build.VERSION.SDK_INT >= 26)
+                Notification.Builder(this, NOTIF_CHANNEL)
+            else
+                @Suppress("DEPRECATION") Notification.Builder(this)
+            val n = builder
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("列印完成，點一下開啟")
+                .setContentText(name)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(System.currentTimeMillis().toInt(), n)
+        } catch (e: Throwable) {
+            CrashLog.save(applicationContext, "通知失敗：\n" + Log.getStackTraceString(e))
+        }
+    }
+
+    // ───────────── 儲存 ─────────────
+
     private fun processAndSave(
         pfd: ParcelFileDescriptor?,
         rawName: String,
@@ -177,7 +271,7 @@ class PdfPrintService : PrintService() {
         isMono: Boolean,
         isFullImg: Boolean,
         cropHF: Boolean
-    ): Pair<String, Int> {
+    ): Saved {
         val source = pfd ?: error("沒有收到列印資料")
         val mode = (if (isMono) "黑白" else "彩色") + (if (cropHF) "_去頁首尾" else "")
         val ext = if (isFullImg) "png" else "pdf"
@@ -192,7 +286,7 @@ class PdfPrintService : PrintService() {
             val fileName = listOf(safe, sizeText, mode, stamp).joinToString("_") + "." + ext
 
             var pageCount = 0
-            writeToDownloads(fileName, mime) { out ->
+            val uri = writeToDownloads(fileName, mime) { out ->
                 if (!isFullImg && !isMono && !cropHF) {
                     // 彩色、不裁切的 PDF：原樣複製
                     ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.copyTo(out) }
@@ -200,12 +294,12 @@ class PdfPrintService : PrintService() {
                 }
                 pageCount = renderDocument(descriptor, out, isMono, isFullImg, cropHF)
             }
-            fileName to pageCount
+            Saved(fileName, pageCount, uri)
         }
     }
 
-    /** 寫入公用「下載」資料夾；失敗時會清掉半成品檔案。 */
-    private fun writeToDownloads(fileName: String, mime: String, writer: (OutputStream) -> Unit) {
+    /** 寫入公用「下載」資料夾，回傳檔案 Uri；失敗時會清掉半成品檔案。 */
+    private fun writeToDownloads(fileName: String, mime: String, writer: (OutputStream) -> Unit): Uri {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -225,6 +319,7 @@ class PdfPrintService : PrintService() {
                 try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
                 throw e
             }
+            return uri
         } else {
             // Android 9 以下：直接寫入下載資料夾（需要 WRITE_EXTERNAL_STORAGE 權限）
             @Suppress("DEPRECATION")
@@ -237,8 +332,11 @@ class PdfPrintService : PrintService() {
                 file.delete()
                 throw e
             }
+            return Uri.fromFile(file)
         }
     }
+
+    // ───────────── 渲染 ─────────────
 
     /** 重繪文件並輸出，回傳頁數。 */
     private fun renderDocument(
@@ -283,6 +381,40 @@ class PdfPrintService : PrintService() {
         return CROP_TOP_PT to vis.toInt()
     }
 
+    /** 掃描頁面，去掉上下純白邊界。回傳 (上方裁掉的 pt, 保留高度 pt)。 */
+    private fun contentRange(page: PdfRenderer.Page, cropHF: Boolean): Pair<Float, Int> {
+        val (baseTop, baseH) = visibleRange(page.height, cropHF)
+        val s = 0.5f
+        val bmp = renderPageBitmap(page, s, baseTop, baseH)
+        try {
+            val w = bmp.width
+            val h = bmp.height
+            val row = IntArray(w)
+            fun hasInk(y: Int): Boolean {
+                bmp.getPixels(row, 0, w, 0, y, w, 1)
+                for (p in row) {
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    if (minOf(r, g, b) < 250) return true // 淺灰邊框也算內容
+                }
+                return false
+            }
+            var first = 0
+            while (first < h && !hasInk(first)) first++
+            if (first >= h) return baseTop to baseH // 整頁空白就維持原樣
+            var last = h - 1
+            while (last > first && !hasInk(last)) last--
+
+            val pad = 3f
+            val top = (first / s - pad).coerceAtLeast(0f)
+            val bottom = ((last + 1) / s + pad).coerceAtMost(baseH.toFloat())
+            return (baseTop + top) to (bottom - top).toInt().coerceAtLeast(1)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     /** 把一頁（扣掉上方 topPt）畫成 Bitmap，高度為 visH * scale。 */
     private fun renderPageBitmap(
         page: PdfRenderer.Page,
@@ -307,7 +439,7 @@ class PdfPrintService : PrintService() {
         return bmp
     }
 
-    /** 全圖列印：所有頁面由上到下合併成一張 PNG。 */
+    /** 全圖列印：所有頁面由上到下合併成一張 PNG（自動去掉每頁上下空白）。 */
     private fun renderFullImage(
         renderer: PdfRenderer,
         count: Int,
@@ -320,7 +452,7 @@ class PdfPrintService : PrintService() {
         // Triple(寬, 保留高度, 上方裁切量)
         val sizes = (0 until count).map { idx ->
             renderer.openPage(idx).use { p ->
-                val (topPt, visH) = visibleRange(p.height, cropHF)
+                val (topPt, visH) = contentRange(p, cropHF)
                 if (p.width > maxW) maxW = p.width
                 totalH += visH
                 Triple(p.width, visH, topPt)
