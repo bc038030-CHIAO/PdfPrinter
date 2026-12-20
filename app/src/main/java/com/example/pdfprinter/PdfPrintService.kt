@@ -18,7 +18,7 @@ import java.util.Locale
 
 class PdfPrintService : PrintService() {
 
-    private val printerKey = "internal_pdf_printer"
+    private val printerKey = "zhiqiao_pdf_printer"
 
     override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession =
         object : PrinterDiscoverySession() {
@@ -37,15 +37,17 @@ class PdfPrintService : PrintService() {
         val caps = PrinterCapabilitiesInfo.Builder(id)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
-            .addMediaSize(PrintAttributes.MediaSize.NA_LETTER, false)
-            .addResolution(PrintAttributes.Resolution("r300", "300 dpi", 300, 300), true)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A2, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
+            .addResolution(PrintAttributes.Resolution("r400", "400 dpi", 400, 400), true)
             .setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
                 PrintAttributes.COLOR_MODE_COLOR
             )
             .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
             .build()
-        return PrinterInfo.Builder(id, "儲存為 PDF（內部印表機）", PrinterInfo.STATUS_IDLE)
+        return PrinterInfo.Builder(id, "治喬開發APP（儲存為 PDF）", PrinterInfo.STATUS_IDLE)
             .setCapabilities(caps)
             .build()
     }
@@ -72,14 +74,18 @@ class PdfPrintService : PrintService() {
         val rawName = job.info.label ?: "document"
         val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val fileName = "${safe}_$stamp.pdf"
+
+        val attrs = job.info.attributes
+        val size = attrs?.mediaSize?.id?.removePrefix("ISO_") ?: "A4"
+        val mode = if (attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) "黑白" else "彩色"
+        val fileName = "${safe}_${size}_${mode}_$stamp.pdf"
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
             put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
             put(
                 MediaStore.MediaColumns.RELATIVE_PATH,
-                Environment.DIRECTORY_DOCUMENTS + "/內部PDF印表機"
+                Environment.DIRECTORY_DOCUMENTS + "/治喬開發APP"
             )
         }
         val uri = contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
