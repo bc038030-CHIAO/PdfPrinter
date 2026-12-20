@@ -3,6 +3,7 @@ package com.example.pdfprinter
 import android.content.ContentValues
 import android.content.Context
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
 import android.print.PrinterCapabilitiesInfo
 import android.print.PrinterId
@@ -92,15 +93,34 @@ class PdfPrintService : PrintService() {
     }
 
     override fun onPrintJobQueued(printJob: PrintJob) {
-        printJob.start()
+        // PrintJob 的資料只能在主執行緒讀取，所以先在這裡全部取出
+        val pfd: ParcelFileDescriptor?
+        val rawName: String
+        val mode: String
+        val sizeText: String
+        try {
+            printJob.start()
+            val info = printJob.info
+            rawName = info.label ?: "document"
+            val attrs = info.attributes
+            mode = if (attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) "黑白" else "彩色"
+            sizeText = attrs?.mediaSize?.id?.removePrefix("ISO_") ?: "A4"
+            pfd = printJob.document.data
+        } catch (e: Throwable) {
+            CrashLog.save(applicationContext, "讀取列印資料失敗：\n" + Log.getStackTraceString(e))
+            try { printJob.fail(e.message ?: "讀取失敗") } catch (_: Throwable) {}
+            toast("列印失敗：${e.message}")
+            return
+        }
+
         Thread {
             try {
-                val saved = savePdf(printJob)
-                printJob.complete()
+                val saved = savePdf(pfd, rawName, sizeText, mode)
+                runOnMain { printJob.complete() }
                 toast("已儲存：$saved")
             } catch (e: Throwable) {
-                CrashLog.save(applicationContext, "列印失敗：\n" + Log.getStackTraceString(e))
-                try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {}
+                CrashLog.save(applicationContext, "寫入 PDF 失敗：\n" + Log.getStackTraceString(e))
+                runOnMain { try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {} }
                 toast("列印失敗：${e.message}")
             }
         }.start()
@@ -110,14 +130,15 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    private fun savePdf(job: PrintJob): String {
-        val rawName = job.info.label ?: "document"
+    private fun savePdf(
+        pfd: ParcelFileDescriptor?,
+        rawName: String,
+        sizeText: String,
+        mode: String
+    ): String {
         val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-
-        val attrs = job.info.attributes
-        val mode = if (attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME) "黑白" else "彩色"
-        val fileName = "${safe}_${mode}_$stamp.pdf"
+        val fileName = "${safe}_${sizeText}_${mode}_$stamp.pdf"
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -130,16 +151,20 @@ class PdfPrintService : PrintService() {
         val uri = contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
             ?: error("無法建立檔案")
 
-        val pfd = job.document.data ?: error("沒有收到列印資料")
-        FileInputStream(pfd.fileDescriptor).use { input ->
+        val source = pfd ?: error("沒有收到列印資料")
+        FileInputStream(source.fileDescriptor).use { input ->
             contentResolver.openOutputStream(uri)!!.use { out -> input.copyTo(out) }
         }
-        pfd.close()
+        source.close()
         return fileName
     }
 
+    private fun runOnMain(block: () -> Unit) {
+        android.os.Handler(mainLooper).post(block)
+    }
+
     private fun toast(msg: String) {
-        android.os.Handler(mainLooper).post {
+        runOnMain {
             Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
         }
     }
