@@ -165,10 +165,11 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    private fun sanitizeFileName(raw: String): String {
+    private fun buildOutputFileName(rawName: String, sizeText: String, mode: String, ext: String): String {
         val invalidChars = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
-        val cleaned = raw.map { if (it in invalidChars) '_' else it }.joinToString("")
-        return cleaned.ifBlank { "document" }
+        val safe = rawName.map { if (it in invalidChars) '_' else it }.joinToString("").ifBlank { "document" }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        return listOf(safe, sizeText, mode, stamp).joinToString("_") + "." + ext
     }
 
     private fun saveAsSingleLongImage(
@@ -181,9 +182,7 @@ class PdfPrintService : PrintService() {
         val mode = if (isMonochrome) "黑白" else "彩色"
 
         return source.use { descriptor ->
-            val safe = sanitizeFileName(rawName)
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val fileName = "${safe}_${sizeText}_${mode}_$stamp.png"
+            val fileName = buildOutputFileName(rawName, sizeText, mode, "png")
 
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -260,5 +259,3 @@ class PdfPrintService : PrintService() {
                     }
 
                     val finalWidth = (maxRawWidth * scale).toInt().coerceAtLeast(1)
-                    val finalHeight = (totalRawHeight * scale).toInt().coerceAtLeast(1)
-
