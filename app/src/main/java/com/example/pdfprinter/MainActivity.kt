@@ -8,6 +8,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -19,12 +20,33 @@ class MainActivity : Activity() {
             setPadding(48, 48, 48, 48)
         }
         layout.addView(TextView(this).apply {
-            text = "治喬開發APP\n\n1. 點下方按鈕開啟「列印」設定\n2. 找到「治喬開發APP」並開啟\n3. 在其他 App 選「列印」→「治喬開發APP（儲存為 PDF）」\n4. 可選紙張 A0~A4、400 dpi、彩色或黑白\n\nPDF 會存到：文件/治喬開發APP"
+            text = "治喬開發APP\n\n" +
+                "1. 點下方按鈕開啟手機「設定」\n" +
+                "2. 進入「連線與共享」→「列印」→ 開啟「治喬開發APP」\n" +
+                "3. 在其他 App 選「列印」→「治喬開發APP（儲存為 PDF）」\n" +
+                "4. 可選紙張 A0~A4、400 dpi、彩色或黑白\n\n" +
+                "PDF 會存到：Download（下載資料夾）"
             textSize = 16f
         })
         layout.addView(Button(this).apply {
-            text = "開啟列印設定"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_PRINT_SETTINGS)) }
+            text = "開啟手機設定"
+            setOnClickListener {
+                try {
+                    // 避開部分手機系統不支援 ACTION_PRINT_SETTINGS 導致「設定」閃退的問題
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                    Toast.makeText(
+                        this@MainActivity,
+                        "請點選「連線與共享」→「列印」→ 開啟「治喬開發APP」",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "請手動前往手機「設定」搜尋「列印」",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         })
 
         val log = CrashLog.read(this)
