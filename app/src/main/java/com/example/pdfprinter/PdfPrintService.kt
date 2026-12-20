@@ -2,6 +2,7 @@ package com.example.pdfprinter
 
 import android.content.ContentValues
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.print.PrintAttributes
@@ -117,7 +118,7 @@ class PdfPrintService : PrintService() {
             try {
                 val saved = savePdf(pfd, rawName, sizeText, mode)
                 runOnMain { printJob.complete() }
-                toast("已儲存：$saved")
+                toast("已儲存至 Download：$saved")
             } catch (e: Throwable) {
                 CrashLog.save(applicationContext, "寫入 PDF 失敗：\n" + Log.getStackTraceString(e))
                 runOnMain { try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {} }
@@ -136,27 +137,50 @@ class PdfPrintService : PrintService() {
         sizeText: String,
         mode: String
     ): String {
-        val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val fileName = "${safe}_${sizeText}_${mode}_$stamp.pdf"
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
-            put(
-                MediaStore.MediaColumns.RELATIVE_PATH,
-                Environment.DIRECTORY_DOCUMENTS + "/治喬開發APP"
-            )
-        }
-        val uri = contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
-            ?: error("無法建立檔案")
-
         val source = pfd ?: error("沒有收到列印資料")
-        FileInputStream(source.fileDescriptor).use { input ->
-            contentResolver.openOutputStream(uri)!!.use { out -> input.copyTo(out) }
+
+        return source.use { descriptor ->
+            val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "document" }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            val fileName = "${safe}_${sizeText}_${mode}_$stamp.pdf"
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+
+            // Android 10 (API 29) 以上優先使用 MediaStore.Downloads，相容性最佳
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+
+            val uri = contentResolver.insert(collection, values) ?: error("無法建立檔案")
+
+            try {
+                FileInputStream(descriptor.fileDescriptor).use { input ->
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        input.copyTo(out)
+                    } ?: error("無法開啟輸出串流")
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                }
+            } catch (e: Throwable) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+
+            fileName
         }
-        source.close()
-        return fileName
     }
 
     private fun runOnMain(block: () -> Unit) {
