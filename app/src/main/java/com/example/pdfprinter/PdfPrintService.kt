@@ -63,6 +63,11 @@ class PdfPrintService : PrintService() {
 
     private val printerKey = "zhiqiao_pdf_printer"
 
+    companion object {
+        // 自訂紙張尺寸 ID：全圖列印
+        private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
+    }
+
     override fun onCreate() {
         super.onCreate()
         CrashLog.install(applicationContext)
@@ -86,12 +91,22 @@ class PdfPrintService : PrintService() {
 
     private fun buildPrinter(): PrinterInfo {
         val id = generatePrinterId(printerKey)
+
+        // 建立「全圖列印」自訂紙張尺寸（寬度採用標準 A4 寬 8268 mils，高度設為加長比例讓系統正常排版分頁）
+        val fullImageMediaSize = PrintAttributes.MediaSize(
+            MEDIA_ID_FULL_IMAGE,
+            "全圖列印",
+            8268,
+            11693
+        )
+
         val caps = PrinterCapabilitiesInfo.Builder(id)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A2, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
+            .addMediaSize(fullImageMediaSize, false) // 新增「全圖列印」選項
             .addResolution(PrintAttributes.Resolution("r400", "400 dpi", 400, 400), true)
             .setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
@@ -99,24 +114,30 @@ class PdfPrintService : PrintService() {
             )
             .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
             .build()
+
         return PrinterInfo.Builder(id, "治喬開發APP（儲存為 PDF）", PrinterInfo.STATUS_IDLE)
             .setCapabilities(caps)
             .build()
     }
 
     override fun onPrintJobQueued(printJob: PrintJob) {
-        // PrintJob 的資料只能在主執行緒讀取，所以先在這裡全部取出
         val pfd: ParcelFileDescriptor?
         val rawName: String
         val isMonochrome: Boolean
         val sizeText: String
+        val isFullImage: Boolean
+
         try {
             printJob.start()
             val info = printJob.info
             rawName = info.label ?: "document"
             val attrs = info.attributes
             isMonochrome = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
-            sizeText = attrs?.mediaSize?.id?.removePrefix("ISO_") ?: "A4"
+
+            val mediaId = attrs?.mediaSize?.id ?: "ISO_A4"
+            isFullImage = (mediaId == MEDIA_ID_FULL_IMAGE)
+            sizeText = if (isFullImage) "全圖列印" else mediaId.removePrefix("ISO_")
+
             pfd = printJob.document.data
         } catch (e: Throwable) {
             CrashLog.save(applicationContext, "讀取列印資料失敗：\n" + Log.getStackTraceString(e))
@@ -127,11 +148,15 @@ class PdfPrintService : PrintService() {
 
         Thread {
             try {
-                val saved = savePdf(pfd, rawName, sizeText, isMonochrome)
+                val saved = if (isFullImage) {
+                    saveAsSingleLongImage(pfd, rawName, sizeText, isMonochrome)
+                } else {
+                    savePdf(pfd, rawName, sizeText, isMonochrome)
+                }
                 runOnMain { printJob.complete() }
                 toast("已儲存至 Download：$saved")
             } catch (e: Throwable) {
-                CrashLog.save(applicationContext, "寫入 PDF 失敗：\n" + Log.getStackTraceString(e))
+                CrashLog.save(applicationContext, "寫入檔案失敗：\n" + Log.getStackTraceString(e))
                 runOnMain { try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {} }
                 toast("列印失敗：${e.message}")
             }
@@ -142,7 +167,8 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    private fun savePdf(
+    // ==================== 紙張選「全圖列印」：合併輸出為單張長圖 (PNG) ====================
+    private fun saveAsSingleLongImage(
         pfd: ParcelFileDescriptor?,
         rawName: String,
         sizeText: String,
@@ -154,37 +180,28 @@ class PdfPrintService : PrintService() {
         return source.use { descriptor ->
             val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "document" }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val fileName = "${safe}_${sizeText}_${mode}_$stamp.pdf"
+            val fileName = "${safe}_${sizeText}_${mode}_$stamp.png"
 
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
             }
 
-            // Android 10 (API 29) 以上優先使用 MediaStore.Downloads，相容性最佳
             val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             } else {
                 MediaStore.Files.getContentUri("external")
             }
 
-            val uri = contentResolver.insert(collection, values) ?: error("無法建立檔案")
+            val uri = contentResolver.insert(collection, values) ?: error("無法建立圖片檔案")
 
             try {
                 contentResolver.openOutputStream(uri)?.use { out ->
-                    if (isMonochrome) {
-                        // 選擇「黑白」時：逐頁渲染並轉為灰階 PDF
-                        writeGrayscalePdf(descriptor, out)
-                    } else {
-                        // 選擇「彩色」時：直接複製原始檔案
-                        FileInputStream(descriptor.fileDescriptor).use { input ->
-                            input.copyTo(out)
-                        }
-                    }
+                    renderMergedLongImage(descriptor, out, isMonochrome)
                 } ?: error("無法開啟輸出串流")
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -201,8 +218,12 @@ class PdfPrintService : PrintService() {
         }
     }
 
-    private fun writeGrayscalePdf(sourcePfd: ParcelFileDescriptor, out: OutputStream) {
-        val tempFile = File.createTempFile("temp_print_", ".pdf", cacheDir)
+    private fun renderMergedLongImage(
+        sourcePfd: ParcelFileDescriptor,
+        out: OutputStream,
+        isMonochrome: Boolean
+    ) {
+        val tempFile = File.createTempFile("temp_img_", ".pdf", cacheDir)
         try {
             FileInputStream(sourcePfd.fileDescriptor).use { input ->
                 FileOutputStream(tempFile).use { tempOut ->
@@ -212,42 +233,30 @@ class PdfPrintService : PrintService() {
 
             ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekablePfd ->
                 PdfRenderer(seekablePfd).use { renderer ->
-                    val pdfDoc = PdfDocument()
-                    val grayPaint = Paint().apply {
-                        val cm = ColorMatrix().apply { setSaturation(0f) }
-                        colorFilter = ColorMatrixColorFilter(cm)
-                    }
-                    val scale = 2.0f
+                    val pageCount = renderer.pageCount
+                    if (pageCount <= 0) error("沒有可列印的頁面")
 
-                    for (i in 0 until renderer.pageCount) {
+                    var maxRawWidth = 0
+                    var totalRawHeight = 0
+                    val pageSizes = ArrayList<Pair<Int, Int>>(pageCount)
+
+                    for (i in 0 until pageCount) {
                         renderer.openPage(i).use { page ->
                             val w = page.width
                             val h = page.height
-                            val bmpW = (w * scale).toInt().coerceAtLeast(1)
-                            val bmpH = (h * scale).toInt().coerceAtLeast(1)
-
-                            val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                            bitmap.eraseColor(Color.WHITE)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-
-                            val pageInfo = PdfDocument.PageInfo.Builder(w, h, i + 1).create()
-                            val newPage = pdfDoc.startPage(pageInfo)
-                            newPage.canvas.save()
-                            newPage.canvas.scale(1f / scale, 1f / scale)
-                            newPage.canvas.drawBitmap(bitmap, 0f, 0f, grayPaint)
-                            newPage.canvas.restore()
-                            pdfDoc.finishPage(newPage)
-
-                            bitmap.recycle()
+                            pageSizes.add(w to h)
+                            if (w > maxRawWidth) maxRawWidth = w
+                            totalRawHeight += h
                         }
                     }
 
-                    pdfDoc.writeTo(out)
-                    pdfDoc.close()
-                }
-            }
-        } finally {
-            tempFile.delete()
-        }
-    }
+                    // 預設 2.0 倍清晰度，但限制總高度最高 16000px 避免多頁文件記憶體溢位
+                    var scale = 2.0f
+                    val maxAllowedHeight = 16000f
+                    if (totalRawHeight * scale > maxAllowedHeight) {
+                        scale = (maxAllowedHeight / totalRawHeight).coerceAtLeast(0.5f)
+                    }
+
+                    val finalWidth = (maxRawWidth * scale).toInt().coerceAtLeast(1)
+                    val finalHeight = (totalRawHeight * scale).toInt().coerceAtLeast(1)
 
