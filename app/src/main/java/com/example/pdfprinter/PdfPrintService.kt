@@ -231,7 +231,7 @@ class PdfPrintService : PrintService() {
     private fun postOpenNotification(view: Intent, name: String) {
         try {
             if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                 != PackageManager.PERMISSION_GRANTED
             ) {
                 return
@@ -245,10 +245,10 @@ class PdfPrintService : PrintService() {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
             val pi = PendingIntent.getActivity(this, 0, view, flags)
-            val builder = if (Build.VERSION.SDK_INT >= 26)
-                Notification.Builder(this, NOTIF_CHANNEL)
-            else
-                @Suppress("DEPRECATION") Notification.Builder(this)
+            @Suppress("DEPRECATION")
+            val builder: Notification.Builder =
+                if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, NOTIF_CHANNEL)
+                else Notification.Builder(this)
             val n = builder
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle("列印完成，點一下開啟")
