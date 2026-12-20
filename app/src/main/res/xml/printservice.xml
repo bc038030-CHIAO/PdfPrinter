@@ -1,4 +1,558 @@
-<?xml version="1.0" encoding="utf-8"?>
-<print-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:settingsActivity="com.example.pdfprinter.MainActivity"
-    android:addPrintersActivity="com.example.pdfprinter.MainActivity" />
+package com.example.pdfprinter
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.print.PrintAttributes
+import android.print.PrinterCapabilitiesInfo
+import android.print.PrinterId
+import android.print.PrinterInfo
+import android.printservice.PrintJob
+import android.printservice.PrintService
+import android.printservice.PrinterDiscoverySession
+import android.provider.MediaStore
+import android.util.Log
+import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Arrays
+import java.util.Date
+import java.util.Locale
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+
+object CrashLog {
+    private const val PREF = "crashlog"
+    private var installed = false
+
+    fun install(ctx: Context) {
+        if (installed) return
+        installed = true
+        val app = ctx.applicationContext
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            save(app, "當機：\n" + Log.getStackTraceString(e))
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    fun save(ctx: Context, text: String) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString("last", text).commit()
+    }
+
+    fun read(ctx: Context): String? =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("last", null)
+
+    fun clear(ctx: Context) {
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().clear().commit()
+    }
+}
+
+/** 串流式 PNG 編碼器：一次只需要一小段圖片在記憶體，可輸出超長圖片。 */
+private class PngStreamWriter(
+    private val out: OutputStream,
+    private val width: Int,
+    height: Int
+) {
+    private val idat = IdatStream()
+    private val deflater = Deflater(Deflater.BEST_SPEED)
+    private val dos = DeflaterOutputStream(idat, deflater, 32 * 1024)
+    private val rowBuf = ByteArray(1 + width * 3)
+
+    init {
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        val ihdr = ByteArray(13)
+        putInt(ihdr, 0, width)
+        putInt(ihdr, 4, height)
+        ihdr[8] = 8   // bit depth
+        ihdr[9] = 2   // RGB
+        ihdr[10] = 0
+        ihdr[11] = 0
+        ihdr[12] = 0
+        writeChunk("IHDR", ihdr, 13)
+    }
+
+    /** 每頁開始前呼叫：把整列先填成白色，窄頁面右側就會是白色。 */
+    fun startPage() {
+        Arrays.fill(rowBuf, 1, rowBuf.size, 0xFF.toByte())
+    }
+
+    fun writeBitmapRows(bmp: Bitmap, mono: Boolean) {
+        val w = bmp.width
+        val rows = bmp.height
+        val px = IntArray(w * rows)
+        bmp.getPixels(px, 0, w, 0, 0, w, rows)
+        for (r in 0 until rows) {
+            var o = 1
+            var p = r * w
+            for (x in 0 until w) {
+                val c = px[p++]
+                var rr = (c shr 16) and 0xFF
+                var gg = (c shr 8) and 0xFF
+                var bb = c and 0xFF
+                if (mono) {
+                    val g = (rr * 299 + gg * 587 + bb * 114) / 1000
+                    rr = g; gg = g; bb = g
+                }
+                rowBuf[o++] = rr.toByte()
+                rowBuf[o++] = gg.toByte()
+                rowBuf[o++] = bb.toByte()
+            }
+            dos.write(rowBuf)
+        }
+    }
+
+    fun finish() {
+        dos.finish()
+        idat.close()
+        writeChunk("IEND", ByteArray(0), 0)
+        deflater.end()
+        out.flush()
+    }
+
+    private fun putInt(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v ushr 24).toByte()
+        b[off + 1] = (v ushr 16).toByte()
+        b[off + 2] = (v ushr 8).toByte()
+        b[off + 3] = v.toByte()
+    }
+
+    private fun writeInt(v: Int) {
+        out.write((v ushr 24) and 0xFF)
+        out.write((v ushr 16) and 0xFF)
+        out.write((v ushr 8) and 0xFF)
+        out.write(v and 0xFF)
+    }
+
+    private fun writeChunk(type: String, data: ByteArray, len: Int) {
+        val t = type.toByteArray(Charsets.US_ASCII)
+        writeInt(len)
+        out.write(t)
+        if (len > 0) out.write(data, 0, len)
+        val crc = CRC32()
+        crc.update(t)
+        if (len > 0) crc.update(data, 0, len)
+        writeInt(crc.value.toInt())
+    }
+
+    private inner class IdatStream : OutputStream() {
+        private val buf = ByteArray(64 * 1024)
+        private var n = 0
+
+        override fun write(b: Int) {
+            if (n == buf.size) flushChunk()
+            buf[n++] = b.toByte()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            var o = off
+            var l = len
+            while (l > 0) {
+                if (n == buf.size) flushChunk()
+                val c = minOf(l, buf.size - n)
+                System.arraycopy(b, o, buf, n, c)
+                n += c
+                o += c
+                l -= c
+            }
+        }
+
+        private fun flushChunk() {
+            if (n > 0) {
+                writeChunk("IDAT", buf, n)
+                n = 0
+            }
+        }
+
+        override fun close() {
+            flushChunk()
+        }
+    }
+}
+
+private class SaveResult(
+    val name: String,
+    val pages: Int,
+    val uri: Uri?,
+    val mime: String
+)
+
+class PdfPrintService : PrintService() {
+
+    private val printerKey = "zhiqiao_pdf_printer"
+
+    companion object {
+        private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
+        private const val RES_ID_NORMAL = "r400"
+        private const val RES_ID_CROP = "r400_crop"
+        private const val CHANNEL_ID = "print_done"
+
+        // 去除頁首頁尾時，每頁上下各裁掉的高度（單位：pt，72pt = 1 吋）
+        private const val CROP_TOP_PT = 32f
+        private const val CROP_BOTTOM_PT = 32f
+
+        // 全圖列印：總高度上限（像素）。超過才會降低解析度
+        private const val MAX_FULL_IMAGE_HEIGHT_PX = 120000f
+
+        // 黑白／去頁首尾的 PDF：單頁最長邊上限（像素）
+        private const val MAX_PAGE_PIXELS = 3500f
+
+        // 全圖列印每一段的像素數（控制記憶體）
+        private const val BAND_PIXELS = 4_000_000
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        CrashLog.install(applicationContext)
+    }
+
+    override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession =
+        object : PrinterDiscoverySession() {
+            override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
+                try {
+                    addPrinters(listOf(buildPrinter()))
+                } catch (e: Throwable) {
+                    CrashLog.save(applicationContext, "建立印表機失敗：\n" + Log.getStackTraceString(e))
+                }
+            }
+
+            override fun onValidatePrinters(printerIds: List<PrinterId>) {}
+            override fun onStopPrinterDiscovery() {}
+            override fun onStartPrinterStateTracking(printerId: PrinterId) {}
+            override fun onStopPrinterStateTracking(printerId: PrinterId) {}
+            override fun onDestroy() {}
+        }
+
+    private fun buildPrinter(): PrinterInfo {
+        val id = generatePrinterId(printerKey)
+        val fullImageSize = PrintAttributes.MediaSize(MEDIA_ID_FULL_IMAGE, "全圖列印", 8268, 11693)
+        val caps = PrinterCapabilitiesInfo.Builder(id)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A2, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
+            .addMediaSize(fullImageSize, false)
+            .addResolution(PrintAttributes.Resolution(RES_ID_NORMAL, "400 dpi", 400, 400), true)
+            .addResolution(PrintAttributes.Resolution(RES_ID_CROP, "400 dpi（去除頁首頁尾）", 400, 400), false)
+            .setColorModes(
+                PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
+                PrintAttributes.COLOR_MODE_COLOR
+            )
+            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+            .build()
+        return PrinterInfo.Builder(id, "治喬開發APP（儲存為 PDF）", PrinterInfo.STATUS_IDLE)
+            .setCapabilities(caps)
+            .build()
+    }
+
+    override fun onPrintJobQueued(printJob: PrintJob) {
+        // PrintJob 的資料要在主執行緒先取出
+        val pfd: ParcelFileDescriptor?
+        val rawName: String
+        val isMono: Boolean
+        val sizeText: String
+        val isFullImg: Boolean
+        val cropHF: Boolean
+        val dpi: Int
+        try {
+            printJob.start()
+            val info = printJob.info
+            rawName = info.label ?: "document"
+            val attrs = info.attributes
+            isMono = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
+            cropHF = attrs?.resolution?.id == RES_ID_CROP
+            dpi = attrs?.resolution?.horizontalDpi?.takeIf { it > 0 } ?: 300
+            val mediaId = attrs?.mediaSize?.id ?: "ISO_A4"
+            isFullImg = (mediaId == MEDIA_ID_FULL_IMAGE)
+            sizeText = if (isFullImg) "全圖列印" else mediaId.removePrefix("ISO_")
+            pfd = printJob.document.data
+        } catch (e: Throwable) {
+            CrashLog.save(applicationContext, "讀取列印資料失敗：\n" + Log.getStackTraceString(e))
+            try { printJob.fail(e.message ?: "讀取失敗") } catch (_: Throwable) {}
+            toast("列印失敗：${e.message}")
+            return
+        }
+
+        Thread {
+            try {
+                val r = processAndSave(pfd, rawName, sizeText, isMono, isFullImg, cropHF, dpi)
+                runOnMain { printJob.complete() }
+                toast(
+                    if (r.pages > 0) "已儲存至 Download：${r.name}（共 ${r.pages} 頁）"
+                    else "已儲存至 Download：${r.name}"
+                )
+                if (r.uri != null) openFile(r.uri, r.mime, r.name)
+            } catch (e: Throwable) {
+                CrashLog.save(applicationContext, "寫入檔案失敗：\n" + Log.getStackTraceString(e))
+                runOnMain { try { printJob.fail(e.message ?: "儲存失敗") } catch (_: Throwable) {} }
+                toast("列印失敗：${e.message}")
+            }
+        }.start()
+    }
+
+    override fun onRequestCancelPrintJob(printJob: PrintJob) {
+        printJob.cancel()
+    }
+
+    private fun processAndSave(
+        pfd: ParcelFileDescriptor?,
+        rawName: String,
+        sizeText: String,
+        isMono: Boolean,
+        isFullImg: Boolean,
+        cropHF: Boolean,
+        dpi: Int
+    ): SaveResult {
+        val source = pfd ?: error("沒有收到列印資料")
+        val mode = (if (isMono) "黑白" else "彩色") + (if (cropHF) "_去頁首尾" else "")
+        val ext = if (isFullImg) "png" else "pdf"
+        val mime = if (isFullImg) "image/png" else "application/pdf"
+
+        return source.use { descriptor ->
+            val invalid = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
+            val safe = rawName.map { if (it in invalid) '_' else it }
+                .joinToString("")
+                .ifBlank { "document" }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            val fileName = listOf(safe, sizeText, mode, stamp).joinToString("_") + "." + ext
+
+            var pageCount = 0
+            val uri = writeToDownloads(fileName, mime) { out ->
+                if (!isFullImg && !isMono && !cropHF) {
+                    // 彩色、不裁切的 PDF：原樣複製
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.copyTo(out) }
+                    return@writeToDownloads
+                }
+                pageCount = renderDocument(descriptor, out, isMono, isFullImg, cropHF, dpi)
+            }
+            SaveResult(fileName, pageCount, uri, mime)
+        }
+    }
+
+    /** 寫入公用「下載」資料夾；失敗時會清掉半成品。Android 10 以上回傳檔案 Uri。 */
+    private fun writeToDownloads(fileName: String, mime: String, writer: (OutputStream) -> Unit): Uri? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = contentResolver.insert(collection, values) ?: error("無法建立檔案")
+            try {
+                val out = contentResolver.openOutputStream(uri) ?: error("無法開啟輸出串流")
+                out.use { writer(it) }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Throwable) {
+                try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                throw e
+            }
+            return uri
+        } else {
+            // Android 9 以下：直接寫入下載資料夾（需要 WRITE_EXTERNAL_STORAGE 權限，不自動開啟）
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, fileName)
+            try {
+                FileOutputStream(file).use { writer(it) }
+            } catch (e: Throwable) {
+                file.delete()
+                throw e
+            }
+            return null
+        }
+    }
+
+    /** 重繪文件並輸出，回傳頁數。 */
+    private fun renderDocument(
+        sourcePfd: ParcelFileDescriptor,
+        out: OutputStream,
+        isMono: Boolean,
+        isFullImg: Boolean,
+        cropHF: Boolean,
+        dpi: Int
+    ): Int {
+        // PdfRenderer 需要可 seek 的檔案，所以先複製到暫存檔
+        val tempFile = File.createTempFile("print_tmp_", ".pdf", cacheDir)
+        try {
+            ParcelFileDescriptor.AutoCloseInputStream(sourcePfd).use { input ->
+                FileOutputStream(tempFile).use { input.copyTo(it) }
+            }
+            return ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekable ->
+                PdfRenderer(seekable).use { renderer ->
+                    val count = renderer.pageCount
+                    if (count <= 0) error("沒有可列印的頁面")
+                    if (isFullImg) {
+                        renderFullImage(renderer, count, out, isMono, cropHF, dpi)
+                    } else {
+                        val paint = if (isMono) Paint().apply {
+                            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                        } else null
+                        renderPdf(renderer, count, out, paint, cropHF, dpi)
+                    }
+                    count
+                }
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private class PageRange(val index: Int, val widthPt: Int, val topPt: Int, val visPt: Int)
+
+    /** 偵測一頁有內容的範圍：回傳 (起始 pt, 高度 pt)；空白頁回傳 (0, 0)。 */
+    private fun detectContent(page: PdfRenderer.Page, cropHF: Boolean): Pair<Int, Int> {
+        val w = page.width
+        val h = page.height
+        val useCrop = cropHF && (h - CROP_TOP_PT - CROP_BOTTOM_PT) >= h * 0.3f
+        val startRow = if (useCrop) CROP_TOP_PT.toInt() else 0
+        val endRow = if (useCrop) h - CROP_BOTTOM_PT.toInt() else h
+
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        try {
+            bmp.eraseColor(Color.WHITE)
+            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+            val line = IntArray(w)
+            var first = -1
+            var last = -1
+            for (y in startRow until endRow) {
+                bmp.getPixels(line, 0, w, 0, y, w, 1)
+                var hit = false
+                for (c in line) {
+                    if (((c shr 16) and 0xFF) < 248 || ((c shr 8) and 0xFF) < 248 || (c and 0xFF) < 248) {
+                        hit = true
+                        break
+                    }
+                }
+                if (hit) {
+                    if (first < 0) first = y
+                    last = y
+                }
+            }
+            if (first < 0) return 0 to 0
+            return first to (last - first + 1)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    /** 畫出一頁中的一段（yPx 起，高 h）。 */
+    private fun renderBand(
+        page: PdfRenderer.Page,
+        scale: Float,
+        topPt: Int,
+        yPx: Int,
+        w: Int,
+        h: Int
+    ): Bitmap {
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        try {
+            bmp.eraseColor(Color.WHITE)
+            val m = Matrix().apply {
+                setScale(scale, scale)
+                postTranslate(0f, -(topPt * scale + yPx))
+            }
+            page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+        } catch (e: Throwable) {
+            bmp.recycle()
+            throw e
+        }
+        return bmp
+    }
+
+    /** 全圖列印：自動去掉每頁上下留白，所有頁面無縫拼成一張原始解析度的 PNG。 */
+    private fun renderFullImage(
+        renderer: PdfRenderer,
+        count: Int,
+        out: OutputStream,
+        isMono: Boolean,
+        cropHF: Boolean,
+        dpi: Int
+    ) {
+        // 第一輪：偵測每頁有內容的範圍
+        val ranges = ArrayList<PageRange>()
+        for (i in 0 until count) {
+            renderer.openPage(i).use { p ->
+                val (top, vis) = detectContent(p, cropHF)
+                if (vis > 0) ranges.add(PageRange(i, p.width, top, vis))
+            }
+        }
+        if (ranges.isEmpty()) error("頁面沒有內容")
+
+        val totalPt = ranges.sumOf { it.visPt }
+        val maxWPt = ranges.maxOf { it.widthPt }
+        val scale = minOf(dpi / 72f, MAX_FULL_IMAGE_HEIGHT_PX / totalPt)
+        val widthPx = (maxWPt * scale).toInt().coerceAtLeast(1)
+        val heights = ranges.map { (it.visPt * scale).toInt().coerceAtLeast(1) }
+        val totalPx = heights.sum()
+
+        // 第二輪：逐段畫出並串流寫成 PNG
+        val png = PngStreamWriter(out, widthPx, totalPx)
+        for ((k, r) in ranges.withIndex()) {
+            renderer.openPage(r.index).use { page ->
+                val wPx = (r.widthPt * scale).toInt().coerceIn(1, widthPx)
+                val hPx = heights[k]
+                png.startPage()
+                val bandH = (BAND_PIXELS / wPx).coerceIn(32, 1024)
+                var y = 0
+                while (y < hPx) {
+                    val bh = minOf(bandH, hPx - y)
+                    val bmp = renderBand(page, scale, r.topPt, y, wPx, bh)
+                    try {
+                        png.writeBitmapRows(bmp, isMono)
+                    } finally {
+                        bmp.recycle()
+                    }
+                    y += bh
+                }
+            }
+        }
+        png.finish()
+    }
+
+    /** 黑白或去頁首頁尾的 PDF：逐頁轉成圖片後重建 PDF（文字會變成圖片）。 */
+    private fun renderPdf(
+        renderer: PdfRenderer,
+        count: Int,
+        out: OutputStream,
+        paint: Paint?,
+        cropHF: Boolean,
+        dpi: Int
+    ) {
+        val doc = PdfDocument()
+        // PdfDocument 在 writeTo 之前還會用到圖片，所以要等寫完才能釋放
+        val keep = ArrayList<Bitmap>()
+        try {
+            for (i in 0 until count) {
+                renderer.openPage(i).use { page ->
+                    val pw = page.width
+                    val useCrop = cropHF && (page.height - CROP_TOP_PT - CROP_BOTTOM_PT) >= page.height * 0.3f
+                    val topPt = if (useCrop) CROP_TOP_PT.toInt() else 0
+                    val visH = if (useCrop) page.height - CROP_TOP_PT.toInt() - CR
