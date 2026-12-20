@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 後方紙張 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,30 h16 l8,8 v12 h-24 z" />
+    <path
+        android:fillColor="#BBDEFB"
+        android:pathData="M58,30 v8 h8 z" />
+
+    <!-- 印表機機身 -->
+    <path
+        android:fillColor="#B0BEC5"
+        android:pathData="M32,48 h44 a4,4 0 0 1 4,4 v20 a4,4 0 0 1 -4,4 h-44 a4,4 0 0 1 -4,-4 v-20 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#78909C"
+        android:pathData="M32,60 h48 v2 h-48 z" />
+    <path
+        android:fillColor="#66BB6A"
+        android:pathData="M73,54.2 a1.8,1.8 0 1 1 0,3.6 a1.8,1.8 0 1 1 0,-3.6 z" />
+
+    <!-- 前方輸出紙張 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,62 h32 v22 h-32 z" />
+
+    <!-- 紅色 PDF 標籤 -->
+    <path
+        android:fillColor="#E53935"
+        android:pathData="M44,68 h20 a2,2 0 0 1 2,2 v8 a2,2 0 0 1 -2,2 h-20 a2,2 0 0 1 -2,-2 v-8 a2,2 0 0 1 2,-2 z" />
+
+    <!-- P -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M45,77 V71 H47.5 Q49,71 49,72.5 Q49,74 47.5,74 H45" />
+    <!-- D -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M52,71 H53.5 Q56,71 56,74 Q56,77 53.5,77 H52 Z" />
+    <!-- F -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M59,77 V71 H63 M59,74 H62" />
+</vector>
