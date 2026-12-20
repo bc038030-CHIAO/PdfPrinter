@@ -64,7 +64,6 @@ class PdfPrintService : PrintService() {
     private val printerKey = "zhiqiao_pdf_printer"
 
     companion object {
-        // 自訂紙張尺寸 ID：全圖列印
         private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
     }
 
@@ -92,7 +91,6 @@ class PdfPrintService : PrintService() {
     private fun buildPrinter(): PrinterInfo {
         val id = generatePrinterId(printerKey)
 
-        // 建立「全圖列印」自訂紙張尺寸（寬度採用標準 A4 寬 8268 mils，高度設為加長比例讓系統正常排版分頁）
         val fullImageMediaSize = PrintAttributes.MediaSize(
             MEDIA_ID_FULL_IMAGE,
             "全圖列印",
@@ -106,7 +104,7 @@ class PdfPrintService : PrintService() {
             .addMediaSize(PrintAttributes.MediaSize.ISO_A2, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
-            .addMediaSize(fullImageMediaSize, false) // 新增「全圖列印」選項
+            .addMediaSize(fullImageMediaSize, false)
             .addResolution(PrintAttributes.Resolution("r400", "400 dpi", 400, 400), true)
             .setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
@@ -167,7 +165,12 @@ class PdfPrintService : PrintService() {
         printJob.cancel()
     }
 
-    // ==================== 紙張選「全圖列印」：合併輸出為單張長圖 (PNG) ====================
+    private fun sanitizeFileName(raw: String): String {
+        val invalidChars = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
+        val cleaned = raw.map { if (it in invalidChars) '_' else it }.joinToString("")
+        return cleaned.ifBlank { "document" }
+    }
+
     private fun saveAsSingleLongImage(
         pfd: ParcelFileDescriptor?,
         rawName: String,
@@ -178,7 +181,7 @@ class PdfPrintService : PrintService() {
         val mode = if (isMonochrome) "黑白" else "彩色"
 
         return source.use { descriptor ->
-            val safe = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "document" }
+            val safe = sanitizeFileName(rawName)
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
             val fileName = "${safe}_${sizeText}_${mode}_$stamp.png"
 
@@ -250,7 +253,6 @@ class PdfPrintService : PrintService() {
                         }
                     }
 
-                    // 預設 2.0 倍清晰度，但限制總高度最高 16000px 避免多頁文件記憶體溢位
                     var scale = 2.0f
                     val maxAllowedHeight = 16000f
                     if (totalRawHeight * scale > maxAllowedHeight) {
