@@ -27,9 +27,8 @@ import android.widget.Toast
 class MainActivity : Activity() {
 
     companion object {
-        // ★ 開發者名稱、開發日期：要改只要改這裡
+        // ★ 開發者名稱：要改只要改這裡
         const val DEVELOPER_NAME = "治喬開發"
-        const val DEV_DATE = "2026-12-20"
         const val APP_TITLE = "治喬開發APP"
         const val PRINTER_NAME = "治喬開發APP（儲存為 PDF）"
 
@@ -61,28 +60,32 @@ class MainActivity : Activity() {
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(16), dp(24), dp(16), dp(24))
         }
 
-        // 標題 + 開發者 + 版本（後面帶開發日期）
+        // 標題 + 開發者
         val header = card().apply {
-            addView(tv(APP_TITLE, 20f, "#1A237E", bold = true))
-            val ver = versionName()
-            val verText = if (ver.isNotEmpty()) "版本 $ver（$DEV_DATE）" else "開發日期 $DEV_DATE"
-            addView(tv("開發者：$DEVELOPER_NAME　$verText", 13f, "#455A64").apply {
-                setPadding(0, dp(2), 0, 0)
+            addView(tv(APP_TITLE, 24f, "#1A237E", bold = true))
+            addView(tv("開發者：$DEVELOPER_NAME", 15f, "#455A64").apply {
+                setPadding(0, dp(4), 0, 0)
             })
+            val ver = versionName()
+            if (ver.isNotEmpty()) {
+                addView(tv("版本 $ver", 13f, "#90A4AE").apply {
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
         }
         content.addView(header)
 
         // 印表機視圖
         val printer = card().apply {
             addView(PrinterIconView(this@MainActivity, enabled == true).apply {
-                layoutParams = LinearLayout.LayoutParams(MATCH, dp(90))
+                layoutParams = LinearLayout.LayoutParams(MATCH, dp(150))
             })
             addView(tv(PRINTER_NAME, 17f, "#263238", bold = true).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, dp(6), 0, dp(2))
+                setPadding(0, dp(8), 0, dp(4))
                 layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
             })
 
@@ -93,14 +96,15 @@ class MainActivity : Activity() {
             }
             addView(tv(statusLabel, 14f, statusColor, bold = true).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, 0, 0, dp(8))
+                setPadding(0, 0, 0, dp(12))
                 layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
             })
 
             addView(row("紙張", "A4、A3、A2、A1、A0、全圖列印"))
             addView(row("色彩", "彩色、黑白"))
             addView(row("選項", "400 dpi、400 dpi（去除頁首頁尾）"))
-            addView(row("輸出", "Download 資料夾，完成後自動開啟"))
+            addView(row("輸出", "Download 資料夾"))
+            addView(row("完成後", "自動開啟檔案"))
         }
         content.addView(printer)
 
@@ -120,12 +124,15 @@ class MainActivity : Activity() {
         }
         content.addView(actions)
 
-        // 使用方式（一行摘要）
+        // 使用方式
         val howTo = card().apply {
+            addView(tv("使用方式", 16f, "#263238", bold = true))
             addView(tv(
-                "使用：啟用服務 → 任何 App 選「列印」→ 選「$PRINTER_NAME」",
-                13f, "#455A64"
-            ))
+                "1. 到列印服務設定，開啟「$APP_TITLE」。\n" +
+                    "2. 在任何 App 選「列印」，印表機選「$PRINTER_NAME」。\n" +
+                    "3. 選紙張與色彩後按列印，檔案會存到 Download，並自動開啟。",
+                14f, "#455A64"
+            ).apply { setPadding(0, dp(8), 0, 0) })
         }
         content.addView(howTo)
 
@@ -145,6 +152,13 @@ class MainActivity : Activity() {
             }
             content.addView(logCard)
         }
+
+        // 頁尾
+        content.addView(tv("© $DEVELOPER_NAME", 12f, "#90A4AE").apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
+        })
 
         return ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#F4F6F8"))
@@ -190,13 +204,13 @@ class MainActivity : Activity() {
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(10), dp(14), dp(10))
+        setPadding(dp(16), dp(16), dp(16), dp(16))
         background = GradientDrawable().apply {
             setColor(Color.WHITE)
             cornerRadius = dp(14).toFloat()
             setStroke(dp(1), Color.parseColor("#DDE3E8"))
         }
-        layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(8) }
+        layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(12) }
     }
 
     private fun tv(text: String, sp: Float, color: String, bold: Boolean = false): TextView =
@@ -209,7 +223,7 @@ class MainActivity : Activity() {
 
     private fun row(label: String, value: String): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        setPadding(0, dp(3), 0, dp(3))
+        setPadding(0, dp(6), 0, dp(6))
         addView(tv(label, 14f, "#78909C").apply {
             layoutParams = LinearLayout.LayoutParams(dp(64), WRAP)
         })
@@ -227,7 +241,7 @@ class MainActivity : Activity() {
                 setColor(Color.parseColor(color))
                 cornerRadius = dp(10).toFloat()
             }
-            layoutParams = LinearLayout.LayoutParams(MATCH, dp(42)).apply { topMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(48)).apply { topMargin = dp(8) }
             setOnClickListener { onClick() }
         }
 }
