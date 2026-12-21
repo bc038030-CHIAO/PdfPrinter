@@ -17,6 +17,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaScannerConnection
@@ -137,6 +138,9 @@ class PdfPrintService : PrintService() {
             .addMediaSize(fullImageSize, false)
             .addResolution(PrintAttributes.Resolution(RES_ID_NORMAL, "400 dpi", 400, 400), true)
             .addResolution(PrintAttributes.Resolution(RES_ID_CROP, "400 dpi（去除頁首頁尾）", 400, 400), false)
+            .addResolution(PrintAttributes.Resolution(RES_ID_BOOKLET, "小冊子（雙面對折，橫向）", 400, 400), false)
+            .addResolution(PrintAttributes.Resolution(RES_ID_2UP, "2 頁合併 1 張（橫向）", 400, 400), false)
+            .addResolution(PrintAttributes.Resolution(RES_ID_4UP, "4 頁合併 1 張", 400, 400), false)
             .setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR or PrintAttributes.COLOR_MODE_MONOCHROME,
                 PrintAttributes.COLOR_MODE_COLOR
@@ -156,13 +160,21 @@ class PdfPrintService : PrintService() {
         val sizeText: String
         val isFullImg: Boolean
         val cropHF: Boolean
+        val layout: Int
         try {
             printJob.start()
             val info = printJob.info
             rawName = info.label ?: "document"
             val attrs = info.attributes
             isMono = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
-            cropHF = attrs?.resolution?.id == RES_ID_CROP
+            val resId = attrs?.resolution?.id
+            cropHF = resId == RES_ID_CROP
+            layout = when (resId) {
+                RES_ID_BOOKLET -> LAYOUT_BOOKLET
+                RES_ID_2UP -> 2
+                RES_ID_4UP -> 4
+                else -> 1
+            }
             val mediaId = attrs?.mediaSize?.id ?: "ISO_A4"
             isFullImg = (mediaId == MEDIA_ID_FULL_IMAGE)
             sizeText = if (isFullImg) "全圖列印" else mediaId.removePrefix("ISO_")
@@ -176,7 +188,7 @@ class PdfPrintService : PrintService() {
 
         Thread {
             try {
-                val saved = processAndSave(pfd, rawName, sizeText, isMono, isFullImg, cropHF)
+                val saved = processAndSave(pfd, rawName, sizeText, isMono, isFullImg, cropHF, layout)
                 runOnMain { printJob.complete() }
                 toast(
                     if (saved.pages > 0) "已儲存至 Download：${saved.name}（共 ${saved.pages} 頁）"
@@ -276,10 +288,17 @@ class PdfPrintService : PrintService() {
         sizeText: String,
         isMono: Boolean,
         isFullImg: Boolean,
-        cropHF: Boolean
+        cropHF: Boolean,
+        layout: Int
     ): Saved {
         val source = pfd ?: error("沒有收到列印資料")
-        val mode = (if (isMono) "黑白" else "彩色") + (if (cropHF) "_去頁首尾" else "")
+        val layoutTag = if (isFullImg) "" else when (layout) {
+            LAYOUT_BOOKLET -> "_小冊子"
+            2 -> "_2合1"
+            4 -> "_4合1"
+            else -> ""
+        }
+        val mode = (if (isMono) "黑白" else "彩色") + (if (cropHF) "_去頁首尾" else "") + layoutTag
         val ext = if (isFullImg) "png" else "pdf"
         val mime = if (isFullImg) "image/png" else "application/pdf"
 
@@ -293,12 +312,12 @@ class PdfPrintService : PrintService() {
 
             var pageCount = 0
             val uri = writeToDownloads(fileName, mime) { out ->
-                if (!isFullImg && !isMono && !cropHF) {
+                if (!isFullImg && !isMono && !cropHF && layout == 1) {
                     // 彩色、不裁切的 PDF：原樣複製
                     ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.copyTo(out) }
                     return@writeToDownloads
                 }
-                pageCount = renderDocument(descriptor, out, isMono, isFullImg, cropHF)
+                pageCount = renderDocument(descriptor, out, isMono, isFullImg, cropHF, layout)
             }
             Saved(fileName, pageCount, uri)
         }
@@ -350,7 +369,8 @@ class PdfPrintService : PrintService() {
         out: OutputStream,
         isMono: Boolean,
         isFullImg: Boolean,
-        cropHF: Boolean
+        cropHF: Boolean,
+        layout: Int
     ): Int {
         // PdfRenderer 需要可 seek 的檔案，所以先複製到暫存檔
         val tempFile = File.createTempFile("print_tmp_", ".pdf", cacheDir)
@@ -368,6 +388,10 @@ class PdfPrintService : PrintService() {
 
                     if (isFullImg) {
                         renderFullImage(renderer, count, out, paint, cropHF)
+                    } else if (layout == LAYOUT_BOOKLET) {
+                        renderBooklet(renderer, count, out, paint, cropHF)
+                    } else if (layout == 2 || layout == 4) {
+                        renderNUp(renderer, count, out, paint, cropHF, layout)
                     } else {
                         renderPdf(renderer, count, out, paint, cropHF)
                     }
@@ -516,6 +540,111 @@ class PdfPrintService : PrintService() {
                         bmp.recycle()
                     }
                 }
+            }
+            doc.writeTo(out)
+        } finally {
+            doc.close()
+        }
+    }
+
+    /** 把第 idx 頁（0 起算）等比縮放、置中畫進 cell；idx 超出頁數就留白。 */
+    private fun placePage(
+        canvas: Canvas,
+        renderer: PdfRenderer,
+        idx: Int,
+        count: Int,
+        cell: RectF,
+        paint: Paint?,
+        cropHF: Boolean
+    ) {
+        if (idx < 0 || idx >= count) return
+        renderer.openPage(idx).use { page ->
+            val (topPt, visH) = visibleRange(page.height, cropHF)
+            val fit = minOf(cell.width() / page.width, cell.height() / visH)
+            val renderScale = minOf(fit * 3f, MAX_PAGE_PIXELS / maxOf(page.width, visH))
+            val bmp = renderPageBitmap(page, renderScale, topPt, visH)
+            try {
+                val dw = page.width * fit
+                val dh = visH * fit
+                val l = cell.left + (cell.width() - dw) / 2f
+                val t = cell.top + (cell.height() - dh) / 2f
+                val p = Paint(paint ?: Paint()).apply { isFilterBitmap = true }
+                canvas.drawBitmap(bmp, null, RectF(l, t, l + dw, t + dh), p)
+            } finally {
+                bmp.recycle()
+            }
+        }
+    }
+
+    /**
+     * 小冊子：頁數補到 4 的倍數，依騎馬釘順序排版，每張紙正反各放 2 頁（橫向）。
+     * 例如 8 頁：[8,1] [2,7] [6,3] [4,5]。印出後雙面（短邊翻轉）對折即成冊。
+     */
+    private fun renderBooklet(
+        renderer: PdfRenderer,
+        count: Int,
+        out: OutputStream,
+        paint: Paint?,
+        cropHF: Boolean
+    ) {
+        val (pw, ph) = renderer.openPage(0).use { it.width to it.height }
+        val sheetW = ph
+        val sheetH = pw
+        val total = ((count + 3) / 4) * 4
+        val doc = PdfDocument()
+        try {
+            var pageNo = 1
+            for (k in 0 until total / 4) {
+                val sides = listOf(
+                    (total - 1 - 2 * k) to (2 * k),       // 正面：左、右
+                    (2 * k + 1) to (total - 2 - 2 * k)    // 背面：左、右
+                )
+                for ((left, right) in sides) {
+                    val info = PdfDocument.PageInfo.Builder(sheetW, sheetH, pageNo++).create()
+                    val pg = doc.startPage(info)
+                    val half = sheetW / 2f
+                    placePage(pg.canvas, renderer, left, count,
+                        RectF(0f, 0f, half, sheetH.toFloat()), paint, cropHF)
+                    placePage(pg.canvas, renderer, right, count,
+                        RectF(half, 0f, sheetW.toFloat(), sheetH.toFloat()), paint, cropHF)
+                    doc.finishPage(pg)
+                }
+            }
+            doc.writeTo(out)
+        } finally {
+            doc.close()
+        }
+    }
+
+    /** 多頁合併：perSheet = 2（橫向左右）或 4（直向 2x2），依頁序由左到右、由上到下。 */
+    private fun renderNUp(
+        renderer: PdfRenderer,
+        count: Int,
+        out: OutputStream,
+        paint: Paint?,
+        cropHF: Boolean,
+        perSheet: Int
+    ) {
+        val (pw, ph) = renderer.openPage(0).use { it.width to it.height }
+        val cols = 2
+        val rows = if (perSheet == 4) 2 else 1
+        val sheetW = if (perSheet == 4) pw else ph
+        val sheetH = if (perSheet == 4) ph else pw
+        val cellW = sheetW / cols.toFloat()
+        val cellH = sheetH / rows.toFloat()
+        val doc = PdfDocument()
+        try {
+            val sheets = (count + perSheet - 1) / perSheet
+            for (s in 0 until sheets) {
+                val info = PdfDocument.PageInfo.Builder(sheetW, sheetH, s + 1).create()
+                val pg = doc.startPage(info)
+                for (i in 0 until perSheet) {
+                    val col = i % cols
+                    val row = i / cols
+                    val cell = RectF(col * cellW, row * cellH, (col + 1) * cellW, (row + 1) * cellH)
+                    placePage(pg.canvas, renderer, s * perSheet + i, count, cell, paint, cropHF)
+                }
+                doc.finishPage(pg)
             }
             doc.writeTo(out)
         } finally {
