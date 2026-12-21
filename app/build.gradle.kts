@@ -11,8 +11,8 @@ android {
         applicationId = "com.zhiqiao.devapp"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 103
+        versionName = "1.03"
     }
 
     buildTypes {
