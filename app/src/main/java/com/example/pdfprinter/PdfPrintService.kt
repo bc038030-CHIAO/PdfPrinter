@@ -80,6 +80,9 @@ class PdfPrintService : PrintService() {
 
     companion object {
         private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
+        private const val MEDIA_ID_BOOKLET = "CUSTOM_BOOKLET"
+        private const val MEDIA_ID_2UP = "CUSTOM_2UP"
+        private const val MEDIA_ID_4UP = "CUSTOM_4UP"
         private const val RES_ID_NORMAL = "r400"
         private const val RES_ID_CROP = "r400_crop"
         private const val RES_ID_BOOKLET = "r400_booklet"
@@ -129,6 +132,10 @@ class PdfPrintService : PrintService() {
         // 單位是 1/1000 吋：寬 A4（8.268 吋），高 30 吋。
         // 讓 Chrome 把整個網頁排在同一張長紙上，不會把卡片切開。
         val fullImageSize = PrintAttributes.MediaSize(MEDIA_ID_FULL_IMAGE, "全圖列印", 8268, 30000)
+        // 以下三個頁面大小等同 A4（高度只差 1～3 / 1000 吋，避免系統視為同一尺寸）
+        val bookletSize = PrintAttributes.MediaSize(MEDIA_ID_BOOKLET, "小冊子（A4 對折）", 8268, 11696)
+        val twoUpSize = PrintAttributes.MediaSize(MEDIA_ID_2UP, "2 合 1（A4）", 8268, 11695)
+        val fourUpSize = PrintAttributes.MediaSize(MEDIA_ID_4UP, "4 合 1（A4）", 8268, 11694)
         val caps = PrinterCapabilitiesInfo.Builder(id)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A3, false)
@@ -136,6 +143,9 @@ class PdfPrintService : PrintService() {
             .addMediaSize(PrintAttributes.MediaSize.ISO_A1, false)
             .addMediaSize(PrintAttributes.MediaSize.ISO_A0, false)
             .addMediaSize(fullImageSize, false)
+            .addMediaSize(bookletSize, false)
+            .addMediaSize(twoUpSize, false)
+            .addMediaSize(fourUpSize, false)
             .addResolution(PrintAttributes.Resolution(RES_ID_NORMAL, "400 dpi", 400, 400), true)
             .addResolution(PrintAttributes.Resolution(RES_ID_CROP, "400 dpi（去除頁首頁尾）", 400, 400), false)
             .addResolution(PrintAttributes.Resolution(RES_ID_BOOKLET, "小冊子（雙面對折，橫向）", 400, 400), false)
@@ -169,15 +179,20 @@ class PdfPrintService : PrintService() {
             isMono = attrs?.colorMode == PrintAttributes.COLOR_MODE_MONOCHROME
             val resId = attrs?.resolution?.id
             cropHF = resId == RES_ID_CROP
-            layout = when (resId) {
-                RES_ID_BOOKLET -> LAYOUT_BOOKLET
-                RES_ID_2UP -> 2
-                RES_ID_4UP -> 4
+            val mid = attrs?.mediaSize?.id
+            layout = when {
+                mid == MEDIA_ID_BOOKLET || resId == RES_ID_BOOKLET -> LAYOUT_BOOKLET
+                mid == MEDIA_ID_2UP || resId == RES_ID_2UP -> 2
+                mid == MEDIA_ID_4UP || resId == RES_ID_4UP -> 4
                 else -> 1
             }
             val mediaId = attrs?.mediaSize?.id ?: "ISO_A4"
             isFullImg = (mediaId == MEDIA_ID_FULL_IMAGE)
-            sizeText = if (isFullImg) "全圖列印" else mediaId.removePrefix("ISO_")
+            sizeText = when {
+                isFullImg -> "全圖列印"
+                mediaId.startsWith("CUSTOM_") -> "A4"
+                else -> mediaId.removePrefix("ISO_")
+            }
             pfd = printJob.document.data
         } catch (e: Throwable) {
             CrashLog.save(applicationContext, "讀取列印資料失敗：\n" + Log.getStackTraceString(e))
@@ -588,8 +603,8 @@ class PdfPrintService : PrintService() {
         cropHF: Boolean
     ) {
         val (pw, ph) = renderer.openPage(0).use { it.width to it.height }
-        val sheetW = ph
-        val sheetH = pw
+        val sheetW = maxOf(pw, ph)
+        val sheetH = minOf(pw, ph)
         val total = ((count + 3) / 4) * 4
         val doc = PdfDocument()
         try {
@@ -628,8 +643,8 @@ class PdfPrintService : PrintService() {
         val (pw, ph) = renderer.openPage(0).use { it.width to it.height }
         val cols = 2
         val rows = if (perSheet == 4) 2 else 1
-        val sheetW = if (perSheet == 4) pw else ph
-        val sheetH = if (perSheet == 4) ph else pw
+        val sheetW = if (perSheet == 4) pw else maxOf(pw, ph)
+        val sheetH = if (perSheet == 4) ph else minOf(pw, ph)
         val cellW = sheetW / cols.toFloat()
         val cellH = sheetH / rows.toFloat()
         val doc = PdfDocument()
