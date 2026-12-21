@@ -35,6 +35,9 @@ class MainActivity : Activity() {
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val REQ_NOTIFY = 1001
+
+        // ★ 畫面縮放：1.0 = 原大小，0.85 = 縮小約 15%，0.7 = 更小
+        private const val UI_SCALE = 0.85f
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,7 +105,7 @@ class MainActivity : Activity() {
 
             addView(row("紙張", "A4、A3、A2、A1、A0、全圖列印"))
             addView(row("色彩", "彩色、黑白"))
-            addView(row("選項", "400 dpi、400 dpi（去除頁首頁尾）"))
+            addView(row("合併", "紙張尺寸選「小冊子」「2 合 1」「4 合 1」"))
             addView(row("輸出", "Download 資料夾"))
             addView(row("完成後", "自動開啟檔案"))
         }
@@ -200,7 +203,7 @@ class MainActivity : Activity() {
 
     // ───────────── 小工具 ─────────────
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density * UI_SCALE).toInt()
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -216,7 +219,7 @@ class MainActivity : Activity() {
     private fun tv(text: String, sp: Float, color: String, bold: Boolean = false): TextView =
         TextView(this).apply {
             this.text = text
-            textSize = sp
+            textSize = sp * UI_SCALE
             setTextColor(Color.parseColor(color))
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
