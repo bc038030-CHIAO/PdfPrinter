@@ -81,6 +81,12 @@ class PdfPrintService : PrintService() {
         private const val MEDIA_ID_FULL_IMAGE = "CUSTOM_FULL_IMAGE"
         private const val RES_ID_NORMAL = "r400"
         private const val RES_ID_CROP = "r400_crop"
+        private const val RES_ID_BOOKLET = "r400_booklet"
+        private const val RES_ID_2UP = "r400_2up"
+        private const val RES_ID_4UP = "r400_4up"
+
+        // 版面模式：1 = 一般，2 = 2 合 1，4 = 4 合 1，-1 = 小冊子
+        private const val LAYOUT_BOOKLET = -1
 
         // 去除頁首頁尾時，每頁上下各裁掉的高度（單位：pt，72pt = 1 吋）
         private const val CROP_TOP_PT = 32f
